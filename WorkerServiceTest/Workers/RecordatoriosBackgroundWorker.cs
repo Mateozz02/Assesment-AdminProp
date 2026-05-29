@@ -17,6 +17,7 @@ public class RecordatoriosBackgroundWorker : BackgroundService
     private readonly IGenIA _aiService;
     private readonly IMailService _notificacionService;
     private readonly MailSettings _settings;
+
     public RecordatoriosBackgroundWorker(
         ILogger<RecordatoriosBackgroundWorker> logger,
         IRecordatorioRepository repository,
@@ -52,9 +53,30 @@ public class RecordatoriosBackgroundWorker : BackgroundService
                 var todosLosPendientes = vencidos.Union(proximos).DistinctBy(r => r.Id).ToList();
                 _logger.LogInformation("[LINQ] Registros detectados a evaluar: {Cant}", todosLosPendientes.Count);
 
-                var resultadosLote = await _aiService.AnalizarRecordatoriosPorLoteAsync(todosLosPendientes);
+                var invalidos = todosLosPendientes
+                    .Where(r => !TieneDatosSuficientes(r, out _))
+                    .ToList();
 
-                foreach (var recordatorio in todosLosPendientes)
+                foreach (var invalido in invalidos)
+                {
+                    TieneDatosSuficientes(invalido, out var motivo);
+                    _logger.LogWarning("Recordatorio ID {Id} marcado como Fallido por datos insuficientes: {Motivo}",
+                        invalido.Id, motivo);
+                    await _repository.ActualizarEstadoAsync(invalido.Id, EstadoRecordatorio.Fallido);
+                }
+
+                var recordatoriosValidos = todosLosPendientes.Except(invalidos).ToList();
+                if (!recordatoriosValidos.Any())
+                {
+                    _logger.LogInformation("No hay recordatorios válidos para procesar en este ciclo.");
+                    _logger.LogInformation("==================================================");
+                    await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                    continue;
+                }
+
+                var resultadosLote = await _aiService.AnalizarRecordatoriosPorLoteAsync(recordatoriosValidos);
+
+                foreach (var recordatorio in recordatoriosValidos)
                 {
                     _logger.LogInformation("--------------------------------------------------");
                     _logger.LogInformation("Procesando ID {Id}: '{Tipo}'", recordatorio.Id, recordatorio.TipoVencimiento);
@@ -69,50 +91,47 @@ public class RecordatoriosBackgroundWorker : BackgroundService
                             _logger.LogWarning("[Alerta Crítica] Múltiples vencimientos idénticos detectados para esta fecha.");
                         }
                     }
-                    if (resultadosLote.TryGetValue(recordatorio.Id, out var resultadoIa))
+
+                    if (!resultadosLote.TryGetValue(recordatorio.Id, out var resultadoIa))
                     {
-                        // Mapeo de datos usando las propiedades 
-                        _logger.LogInformation("[IA Mensaje Sugerido]:\n{Msg}", resultadoIa.TextoSugerido.Trim());
-                        
-                        if (recordatorio.Prioridad != resultadoIa.UrgenciaClasificada)
-                        {
-                            _logger.LogInformation("[IA Clasificación]: Prioridad actualizada de {Antes} a {Ahora}", 
-                                recordatorio.Prioridad, resultadoIa.UrgenciaClasificada);
-                            recordatorio.Prioridad = resultadoIa.UrgenciaClasificada;
-                        }
+                        _logger.LogWarning("No se encontró resultado IA para el recordatorio ID {Id}. Marcado como Fallido.", recordatorio.Id);
+                        await _repository.ActualizarEstadoAsync(recordatorio.Id, EstadoRecordatorio.Fallido);
+                        continue;
+                    }
 
-                        _logger.LogInformation("Despachando canales de comunicación...");
+                    _logger.LogInformation("[IA Mensaje Sugerido]:\n{Msg}", resultadoIa.TextoSugerido.Trim());
 
-                    
-                        bool emailOk = await _notificacionService.EnviarEmailAsync(
-                            _settings.ClientTest,
-                            $"[Alerta Urgente] Vencimiento de {recordatorio.TipoVencimiento}", 
-                            resultadoIa.TextoSugerido
-                        );
-                        
+                    if (recordatorio.Prioridad != resultadoIa.UrgenciaClasificada)
+                    {
+                        _logger.LogInformation("[IA Clasificación]: Prioridad actualizada de {Antes} a {Ahora}",
+                            recordatorio.Prioridad, resultadoIa.UrgenciaClasificada);
+                        recordatorio.Prioridad = resultadoIa.UrgenciaClasificada;
+                    }
 
-                        bool pushOk = await _notificacionService.EnviarPushFirebaseAsync(
-                            recordatorio.ConsorcioId,
-                            $"Vencimiento Próximo: {recordatorio.TipoVencimiento}",
-                            $"Recordatorio ID {recordatorio.Id} requiere atención."
-                        );  
+                    _logger.LogInformation("Despachando canales de comunicación...");
 
-                        if (pushOk && emailOk)
-                        {
-                            await _repository.ActualizarEstadoAsync(recordatorio.Id, EstadoRecordatorio.Notificado);
-                            _logger.LogInformation("Email Enviado y Notificacion enviada con éxito");
-                        }
-                        else
-                        {
-                            await _repository.ActualizarEstadoAsync(recordatorio.Id, EstadoRecordatorio.Fallido);
-                            _logger.LogInformation("Email Fallido y Notificacion Fallida");
-                        }
+                    bool emailOk = await _notificacionService.EnviarEmailAsync(
+                        _settings.ClientTest,
+                        $"[Alerta Urgente] Vencimiento de {recordatorio.TipoVencimiento}",
+                        resultadoIa.TextoSugerido
+                    );
+
+                    bool pushOk = await _notificacionService.EnviarPushFirebaseAsync(
+                        recordatorio.ConsorcioId,
+                        $"Vencimiento Próximo: {recordatorio.TipoVencimiento}",
+                        $"Recordatorio ID {recordatorio.Id} requiere atención."
+                    );
+
+                    if (pushOk && emailOk)
+                    {
+                        await _repository.ActualizarEstadoAsync(recordatorio.Id, EstadoRecordatorio.Notificado);
+                        _logger.LogInformation("Email enviado y notificación enviada con éxito.");
                     }
                     else
                     {
-                        _logger.LogWarning("No se encontró resultado para el recordatorio ID {Id}", recordatorio.Id);
+                        await _repository.ActualizarEstadoAsync(recordatorio.Id, EstadoRecordatorio.Fallido);
+                        _logger.LogInformation("Email o notificación fallida. Recordatorio marcado como Fallido.");
                     }
-
                 }
 
                 _logger.LogInformation("==================================================");
@@ -122,9 +141,44 @@ public class RecordatoriosBackgroundWorker : BackgroundService
                 _logger.LogError(ex, "Error imprevisto en el bucle periódico.");
             }
 
-            //Periodo de 30 seg para cada ciclo
             _logger.LogInformation("Esperando intervalo para el siguiente control...");
             await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
         }
     }
+
+    private bool TieneDatosSuficientes(Recordatorio recordatorio, out string motivo)
+    {
+        if (recordatorio.Id <= 0)
+        {
+            motivo = "Id inválido.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(recordatorio.TipoVencimiento))
+        {
+            motivo = "Tipo de vencimiento vacío.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(recordatorio.Descripcion))
+        {
+            motivo = "Descripción vacía.";
+            return false;
+        }
+
+        if (recordatorio.ConsorcioId <= 0)
+        {
+            motivo = "ConsorcioId inválido.";
+            return false;
+        }
+
+        if (recordatorio.FechaVencimiento == default)
+        {
+            motivo = "Fecha de vencimiento no válida.";
+            return false;
+        }
+
+        motivo = string.Empty;
+        return true;
     }
+}

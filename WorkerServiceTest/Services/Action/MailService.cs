@@ -2,6 +2,8 @@ using WorkerServiceTest.Entities;
 using WorkerServiceTest.Services.Interface;
 using Google.Apis.Auth.OAuth2;
 using Microsoft.Extensions.Options;
+using Polly;
+using Polly.Retry;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Mail;
@@ -12,9 +14,11 @@ namespace WorkerServiceTest.Services.Action;
 
 public class MailService : IMailService
 {
+    private const int MaxRetryAttempts = 3;
     private readonly MailSettings _settings;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<MailService> _logger;
+
     public MailService(IOptions<MailSettings> options, IHttpClientFactory httpClientFactory, ILogger<MailService> logger)
     {
         _settings = options.Value;
@@ -22,7 +26,35 @@ public class MailService : IMailService
         _logger = logger;
     }
 
-    public async Task<bool> EnviarEmailAsync(string destinatario, string asunto, string mensajeBody)
+    public Task<bool> EnviarEmailAsync(string destinatario, string asunto, string mensajeBody)
+    {
+        if (!ValidarEmailRequest(destinatario, asunto, mensajeBody, out var motivo))
+        {
+            _logger.LogWarning("Solicitud de email inválida: {Motivo}", motivo);
+            return Task.FromResult(false);
+        }
+
+        return ExecuteWithRetryAsync(() => EnviarEmailInternoAsync(destinatario, asunto, mensajeBody), "EnviarEmailAsync");
+    }
+
+    public Task<bool> EnviarPushFirebaseAsync(int consorcioId, string titulo, string mensajeBody)
+    {
+        if (!ValidarPushRequest(consorcioId, titulo, mensajeBody, out var motivo))
+        {
+            _logger.LogWarning("Solicitud de push inválida: {Motivo}", motivo);
+            return Task.FromResult(false);
+        }
+
+        if (!ValidarFirebaseConfiguration(out motivo))
+        {
+            _logger.LogWarning("Configuración Firebase inválida: {Motivo}", motivo);
+            return Task.FromResult(false);
+        }
+
+        return ExecuteWithRetryAsync(() => EnviarPushFirebaseInternoAsync(consorcioId, titulo, mensajeBody), "EnviarPushFirebaseAsync");
+    }
+
+    private async Task<bool> EnviarEmailInternoAsync(string destinatario, string asunto, string mensajeBody)
     {
         try
         {
@@ -42,16 +74,13 @@ public class MailService : IMailService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error al enviar email a {Destino}", destinatario);
-            return false;
+            throw;
         }
     }
 
-   public async Task<bool> EnviarPushFirebaseAsync(int consorcioId, string titulo, string mensajeBody)
-{
-    try
+    private async Task<bool> EnviarPushFirebaseInternoAsync(int consorcioId, string titulo, string mensajeBody)
     {
         var accessToken = await ObtenerAccessTokenAsync();
-
         var cliente = _httpClientFactory.CreateClient("Firebase");
         cliente.DefaultRequestHeaders.Authorization =
             new AuthenticationHeaderValue("Bearer", accessToken);
@@ -73,7 +102,7 @@ public class MailService : IMailService
             }
         };
 
-        var contenido = new StringContent(
+        using var contenido = new StringContent(
             JsonSerializer.Serialize(payload),
             Encoding.UTF8,
             "application/json"
@@ -84,31 +113,152 @@ public class MailService : IMailService
             contenido
         );
 
-        return response.IsSuccessStatusCode;
-    }
-    catch (Exception ex)
-    {
-        _logger.LogError(ex, "Error enviando push Firebase para consorcio {Id}", consorcioId);
+        if (response.IsSuccessStatusCode)
+        {
+            return true;
+        }
+
+        var body = await response.Content.ReadAsStringAsync();
+        _logger.LogWarning("Push Firebase fallido para consorcio {ConsorcioId}. Status: {Status}. Body: {Body}",
+            consorcioId, response.StatusCode, body);
+
+        if (EsCodigoTransitorio(response.StatusCode))
+        {
+            throw new HttpRequestException($"Push Firebase temporal fallido con status {response.StatusCode}");
+        }
+
         return false;
     }
-}
+
+    private async Task<bool> ExecuteWithRetryAsync(Func<Task<bool>> action, string operation)
+    {
+        AsyncRetryPolicy<bool> retryPolicy = Policy<bool>
+            .Handle<Exception>()
+            .WaitAndRetryAsync(
+                retryCount: MaxRetryAttempts - 1,
+                sleepDurationProvider: retryAttempt => TimeSpan.FromSeconds(Math.Pow(2, retryAttempt)),
+                onRetry: (outcome, timespan, retryAttempt, context) =>
+                {
+                    if (outcome.Exception is not null)
+                    {
+                        _logger.LogWarning(outcome.Exception, "{Operacion} falló en el intento {Intento}. Reintentando en {Segundos}s.",
+                            operation, retryAttempt, timespan.TotalSeconds);
+                    }
+                    else
+                    {
+                        _logger.LogWarning("{Operacion} falló en el intento {Intento}. Reintentando en {Segundos}s.",
+                            operation, retryAttempt, timespan.TotalSeconds);
+                    }
+                });
+
+        try
+        {
+            return await retryPolicy.ExecuteAsync(action);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "{Operacion} falló después de {MaxIntentos} intentos.", operation, MaxRetryAttempts);
+            return false;
+        }
+    }
 
     #region Métodos Privados
+
+    private bool ValidarEmailRequest(string destinatario, string asunto, string mensajeBody, out string motivo)
+    {
+        if (string.IsNullOrWhiteSpace(destinatario))
+        {
+            motivo = "Destinatario vacío.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(asunto))
+        {
+            motivo = "Asunto vacío.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(mensajeBody))
+        {
+            motivo = "Mensaje vacío.";
+            return false;
+        }
+
+        motivo = string.Empty;
+        return true;
+    }
+
+    private bool ValidarPushRequest(int consorcioId, string titulo, string mensajeBody, out string motivo)
+    {
+        if (consorcioId <= 0)
+        {
+            motivo = "ConsorcioId inválido.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(titulo))
+        {
+            motivo = "Título de push vacío.";
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(mensajeBody))
+        {
+            motivo = "Mensaje de push vacío.";
+            return false;
+        }
+
+        motivo = string.Empty;
+        return true;
+    }
+
+    private bool ValidarFirebaseConfiguration(out string motivo)
+    {
+        if (string.IsNullOrWhiteSpace(_settings.Firebase.ProjectId))
+        {
+            motivo = "ProjectId de Firebase no está configurado.";
+            return false;
+        }
+
+        var sa = _settings.Firebase.ServiceAccount;
+        if (string.IsNullOrWhiteSpace(sa.Type) ||
+            string.IsNullOrWhiteSpace(sa.ProjectId) ||
+            string.IsNullOrWhiteSpace(sa.PrivateKey) ||
+            string.IsNullOrWhiteSpace(sa.ClientEmail) ||
+            string.IsNullOrWhiteSpace(sa.ClientId) ||
+            string.IsNullOrWhiteSpace(sa.AuthUri) ||
+            string.IsNullOrWhiteSpace(sa.TokenUri))
+        {
+            motivo = "Credenciales de service account incompletas.";
+            return false;
+        }
+
+        motivo = string.Empty;
+        return true;
+    }
+
     private async Task<string> ObtenerAccessTokenAsync()
     {
         var sa = _settings.Firebase.ServiceAccount;
 
-        
+        if (!ValidarFirebaseConfiguration(out var invalidReason))
+        {
+            throw new InvalidOperationException($"Configuración Firebase inválida: {invalidReason}");
+        }
+
         var serviceAccountJson = JsonSerializer.Serialize(new
         {
-            type             = sa.Type,
-            project_id       = sa.ProjectId,
-            private_key_id   = sa.PrivateKeyId,
-            private_key      = sa.PrivateKey,
-            client_email     = sa.ClientEmail,
-            client_id        = sa.ClientId,
-            auth_uri         = sa.AuthUri,
-            token_uri        = sa.TokenUri
+            type = sa.Type,
+            project_id = sa.ProjectId,
+            private_key_id = sa.PrivateKeyId,
+            private_key = sa.PrivateKey,
+            client_email = sa.ClientEmail,
+            client_id = sa.ClientId,
+            auth_uri = sa.AuthUri,
+            token_uri = sa.TokenUri,
+            auth_provider_x509_cert_url = sa.AuthProviderX509CertUrl,
+            client_x509_cert_url = sa.ClientX509CertUrl,
+            universe_domain = sa.UniverseDomain
         });
 
         var credential = GoogleCredential
@@ -120,6 +270,17 @@ public class MailService : IMailService
 
         return token;
     }
+
+    private static bool EsCodigoTransitorio(HttpStatusCode statusCode)
+    {
+        return statusCode == HttpStatusCode.RequestTimeout ||
+               statusCode == (HttpStatusCode)429 ||
+               statusCode == HttpStatusCode.InternalServerError ||
+               statusCode == HttpStatusCode.BadGateway ||
+               statusCode == HttpStatusCode.ServiceUnavailable ||
+               statusCode == HttpStatusCode.GatewayTimeout;
+    }
+
     private SmtpClient CrearClienteSmtp()
     {
         var host = string.IsNullOrWhiteSpace(_settings.Smtp.Host) ? "localhost" : _settings.Smtp.Host;
